@@ -1,4 +1,4 @@
-name: Idempotent Mattermost Migration & Upgrade
+﻿name: Idempotent Mattermost Migration & Upgrade
 
 on:
   push:
@@ -16,6 +16,15 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      # 0. Создаём .env из секретов (нужен ВСЕГДА: и postgres, и deploy читают его)
+      - name: Create .env from secrets
+        run: |
+          @(
+            "DB_MYSQL_ROOT_PASSWORD=${{ secrets.DB_MYSQL_ROOT_PASSWORD }}",
+            "DB_POSTGRES_PASSWORD=${{ secrets.DB_POSTGRES_PASSWORD }}"
+          ) | Out-File -FilePath .env -Encoding ascii
+          echo "[OK] .env created from GitHub Secrets"
 
       # 1. Идемпотентность: проверяем флаг-файл
       - name: Check Migration Status
@@ -53,7 +62,7 @@ jobs:
           echo "Starting PostgreSQL to receive data..."
           docker compose -f $env:COMPOSE_FILE up -d mattermost-postgres
           echo "Waiting for PostgreSQL to initialize..."
-          Start-Sleep -Seconds 15
+          Start-Sleep -Seconds 30
 
       # 4. Гетерогенная миграция pgloader (include drop = идемпотентность)
       - name: Run pgloader (With Schema Drop for Idempotency)
