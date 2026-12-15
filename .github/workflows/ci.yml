@@ -1,0 +1,123 @@
+name: Full Stack Application Deployment Test
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  COMPOSE_PROJECT_NAME: lab2
+
+jobs:
+  deploy-and-test:
+    runs-on: self-hosted
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Create .env file from secrets
+        run: |
+          echo "Creating .env file from GitHub Secrets..."
+          @'
+DB_HOST=${{ secrets.DB_HOST }}
+DB_PORT=${{ secrets.DB_PORT }}
+DB_NAME=${{ secrets.DB_NAME }}
+DB_USER=${{ secrets.DB_USER }}
+DB_PASSWORD=${{ secrets.DB_PASSWORD }}
+APP_PORT=${{ secrets.APP_PORT }}
+APP_SECRET=${{ secrets.APP_SECRET }}
+COMPOSE_PROJECT_NAME=${{ env.COMPOSE_PROJECT_NAME }}
+'@ | Out-File -FilePath .env -Encoding utf8
+          echo ".env file created successfully"
+
+      - name: Deploy with Docker Compose
+        run: |
+          echo "Starting application stack..."
+          docker compose up -d --build
+          echo "Waiting for services to start..."
+          Start-Sleep -Seconds 15
+          echo "Checking container status..."
+          docker compose ps
+
+      - name: Verify containers are running
+        run: |
+          $output = docker compose ps
+          if ($output | Select-String "Up") {
+            echo "All containers are running"
+          } else {
+            echo "Some containers failed to start"
+            docker compose logs
+            exit 1
+          }
+
+      - name: Run application tests
+        run: |
+          echo "Running application tests..."
+          
+          echo "1. Testing application and database connectivity..."
+          $response = Invoke-WebRequest -Uri "http://localhost:8080/" -UseBasicParsing
+          if ($response.StatusCode -eq 200) {
+            echo "Web application is healthy (Status 200)"
+          } else {
+            echo "Web application health check failed"
+            exit 1
+          }
+
+          $apiResponse = Invoke-WebRequest -Uri "http://localhost:8080/api/items" -UseBasicParsing
+          if ($apiResponse.StatusCode -eq 200) {
+            echo "Application database connection working"
+          } else {
+            echo "Application database connection failed"
+            exit 1
+          }
+
+          echo "2. Testing data consistency..."
+          
+          $dbCount = docker compose exec -T db psql -U app -d appdb -t -c "SELECT COUNT(*) FROM items;" | ForEach-Object { $_.Trim() }
+          echo "Database count: $dbCount"
+          
+          $webJson = (Invoke-WebRequest -Uri "http://localhost:8080/api/items" -UseBasicParsing).Content
+          $webCount = ([regex]::Matches($webJson, '"id"')).Count
+          echo "Web API count: $webCount"
+          
+          if ($dbCount -eq $webCount) {
+            echo "Data consistency test passed"
+          } else {
+            echo "Data consistency test failed"
+            exit 1
+          }
+
+      - name: Create test report
+        run: |
+          echo "📋 Creating test report..."
+          $date = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+          $report = @"
+# Deployment Test Report
+- Date: $date
+- Application: Healthy
+- Database: Connected
+- Data Consistency: Passed
+- Containers: Running
+"@
+          $report | Out-File -FilePath test-report.md -Encoding utf8
+
+      - name: Save Docker logs
+        if: always()
+        run: |
+          echo "Saving Docker logs..."
+          docker compose logs > deployment-logs.txt
+          docker images > docker-images.txt
+          docker ps -a > docker-ps.txt
+
+      - name: Upload deployment artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-artifacts
+          path: |
+            .env
+            test-report.md
+            deployment-logs.txt
+            docker-images.txt
+            docker-ps.txt
+          retention-days: 30
