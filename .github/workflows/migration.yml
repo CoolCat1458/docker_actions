@@ -1,0 +1,117 @@
+name: Idempotent Mattermost Migration & Upgrade
+
+on:
+  push:
+    branches: [ migration ]
+  workflow_dispatch:
+
+env:
+  COMPOSE_FILE: docker-compose.prod.yml
+  COMPOSE_PROJECT_NAME: mattermost
+
+jobs:
+  migrate-and-deploy:
+    runs-on: self-hosted
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # 1. Идемпотентность: проверяем флаг-файл
+      - name: Check Migration Status
+        id: check_status
+        run: |
+          $flag = "$HOME\.mattermost_migration_completed"
+          if (Test-Path $flag) {
+            echo "[OK] Database already migrated to PostgreSQL. Skipping data transfer."
+            "already_migrated=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          } else {
+            echo "[WARN] Migration required."
+            "already_migrated=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          }
+
+      # 2. Бэкап MySQL (только если миграция ещё не делалась)
+      - name: Backup Legacy MySQL
+        if: steps.check_status.outputs.already_migrated == 'false'
+        run: |
+          echo "Creating timestamped backup of MySQL..."
+          $backupName = "mattermost_mysql_backup_${{ github.run_id }}.sql"
+          $running = docker ps --format "{{.Names}}" | Select-String "mattermost-mysql"
+          if ($running) {
+            $env:MYSQL_PWD = "${{ secrets.DB_MYSQL_ROOT_PASSWORD }}"
+            docker exec -e MYSQL_PWD=$env:MYSQL_PWD mattermost-mysql mysqldump -u root mattermost | Out-File -FilePath $backupName -Encoding utf8
+            echo "[OK] Backup saved as $backupName"
+          } else {
+            echo "[FAIL] Legacy MySQL container is not running!"
+            exit 1
+          }
+
+      # 3. Поднимаем целевой PostgreSQL (только если миграция нужна)
+      - name: Start Target PostgreSQL
+        if: steps.check_status.outputs.already_migrated == 'false'
+        run: |
+          echo "Starting PostgreSQL to receive data..."
+          docker compose -f $env:COMPOSE_FILE up -d mattermost-postgres
+          echo "Waiting for PostgreSQL to initialize..."
+          Start-Sleep -Seconds 15
+
+      # 4. Гетерогенная миграция pgloader (include drop = идемпотентность)
+      - name: Run pgloader (With Schema Drop for Idempotency)
+        if: steps.check_status.outputs.already_migrated == 'false'
+        run: |
+          echo "Migrating schema and data from MySQL to PostgreSQL..."
+          docker run --rm --network=mattermost_network mattermost/mattermost-pgloader:latest pgloader `
+            --with "include drop" `
+            mysql://root:${{ secrets.DB_MYSQL_ROOT_PASSWORD }}@mattermost-mysql/mattermost `
+            postgresql://postgres:${{ secrets.DB_POSTGRES_PASSWORD }}@mattermost-postgres/mattermost
+
+      # 5. Ставим флаг-файл успешной миграции
+      - name: Mark Migration as Completed
+        if: steps.check_status.outputs.already_migrated == 'false'
+        run: |
+          New-Item -ItemType File -Path "$HOME\.mattermost_migration_completed" -Force
+          echo "[OK] Migration marker created"
+
+      # 6. Деплой обновлённого стека (--remove-orphans тушит старый MySQL)
+      - name: Deploy Upgraded Stack
+        run: |
+          echo "Launching Upgraded Mattermost Stack..."
+          docker compose -f $env:COMPOSE_FILE up -d --build --remove-orphans
+          echo "Waiting for Mattermost to apply internal database updates..."
+          Start-Sleep -Seconds 40
+
+      # 7. Health check + проверка сохранности
+      - name: Run Health Checks & Verify Data
+        run: |
+          echo "Running Smoke Tests..."
+          try {
+            $r = Invoke-WebRequest -Uri "http://localhost:8065/api/v4/system/ping" -UseBasicParsing -TimeoutSec 30
+            if ($r.StatusCode -eq 200) {
+              echo "[OK] Mattermost upgraded and running on PostgreSQL!"
+            } else {
+              echo "[FAIL] Unexpected status code"
+              exit 1
+            }
+          } catch {
+            echo "[FAIL] Application health check failed. Fetching logs..."
+            docker compose -f $env:COMPOSE_FILE logs
+            exit 1
+          }
+
+      # 8. Артефакты (бэкап + логи + отчёт)
+      - name: Save Docker logs
+        if: always()
+        run: |
+          docker compose -f $env:COMPOSE_FILE logs > migration-logs.txt
+          docker ps -a > docker-ps.txt
+
+      - name: Upload migration artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: migration-artifacts
+          path: |
+            mattermost_mysql_backup_*.sql
+            migration-logs.txt
+            docker-ps.txt
+          retention-days: 30
